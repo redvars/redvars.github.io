@@ -2,18 +2,20 @@
 # Installs the redvars CLI on Linux, macOS and WSL:
 #
 #   curl -fsSL https://redvars.com/install.sh | bash
-#   curl -fsSL https://redvars.com/install.sh | bash -s preview    # or a version, such as 0.3.0
+#   curl -fsSL https://redvars.com/install.sh | bash -s preview    # or a version, such as 0.10.0
 #
-# Reads the version and the download's SHA-256 from the store (v1/cli/<stable|preview|version>.txt
-# on https://store.redvars.com), downloads the executable, gzip-compressed, from the store's
-# releases (https://store.redvars.com/releases), checks the digest before it unpacks it, and puts it
-# in ~/.local/bin, or in /usr/local/bin when run as root, so that services can run it.
-# `redvars upgrade` updates it and `redvars uninstall` removes it.
+# The CLI is an npm package, run by Node 26 or later, which this needs with its npm. It reads the
+# version and the package's SHA-256 from the store (v1/cli/<stable|preview|version>.txt on
+# https://store.redvars.com), downloads the package from the store's releases
+# (https://store.redvars.com/releases), checks the digest, and gives the file to "npm install -g".
+# The package carries its dependencies, so npm reads no registry. Run it again to upgrade;
+# "npm uninstall -g @redvars/cli" removes the CLI.
 #
 # PLATFORM_STORE_URL and PLATFORM_RELEASES_URL point it at a mirror of the store and its releases.
 
 VERSION_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
-download=""
+NODE_MAJOR=26
+work=""
 
 # Everything runs from main, called on the last line, so a download cut short runs nothing.
 main() {
@@ -21,31 +23,22 @@ main() {
 
   local target="${1:-stable}"
   if [ "$target" != stable ] && [ "$target" != preview ] && ! [[ "$target" =~ $VERSION_PATTERN ]]; then
-    fail "the version is stable, preview or a version such as 0.3.0, not \"$target\""
+    fail "the version is stable, preview or a version such as 0.10.0, not \"$target\""
   fi
   local store="${PLATFORM_STORE_URL:-https://store.redvars.com}"
   local releases="${PLATFORM_RELEASES_URL:-https://store.redvars.com/releases}"
   command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || fail "needs curl or wget"
   command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || fail "needs sha256sum or shasum to check the download"
 
-  local os arch
   case "$(uname -s)" in
-    Linux) os=linux ;;
-    Darwin) os=darwin ;;
     MINGW* | MSYS* | CYGWIN*) fail "on Windows, run this in PowerShell instead: irm https://redvars.com/install.ps1 | iex" ;;
-    *) fail "redvars runs on Linux, macOS and Windows, not $(uname -s)" ;;
   esac
-  case "$(uname -m)" in
-    x86_64 | amd64) arch=x64 ;;
-    arm64 | aarch64) arch=arm64 ;;
-    *) fail "redvars runs on x64 and arm64, not $(uname -m)" ;;
-  esac
-  # A shell under Rosetta reports x64 on an Apple silicon Mac; the arm64 executable is the one to run.
-  if [ "$os" = darwin ] && [ "$arch" = x64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
-    arch=arm64
-  fi
-  if [ "$os" = linux ] && ldd --version 2>&1 | grep -qi musl; then
-    fail "redvars needs glibc; musl systems such as Alpine are not supported yet"
+  command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || fail "redvars runs on Node $NODE_MAJOR or later, with its npm; install it from https://nodejs.org and run this again"
+  local node
+  node="$(node --version)"
+  node="${node#v}"
+  if ! [[ "${node%%.*}" =~ ^[0-9]+$ ]] || [ "${node%%.*}" -lt "$NODE_MAJOR" ]; then
+    fail "redvars runs on Node $NODE_MAJOR or later; this is Node $node ($(command -v node)). Install a newer one from https://nodejs.org and run this again"
   fi
 
   local index
@@ -57,53 +50,53 @@ main() {
   fi
   local version digest="" file=""
   version="$(printf '%s\n' "$index" | head -n 1)"
-  read -r digest file < <(printf '%s\n' "$index" | awk -v wanted="$os-$arch" '$1 == wanted { print $2, $3; exit }') || true
+  # The package runs wherever Node does, so the store lists it for any system.
+  read -r digest file < <(printf '%s\n' "$index" | awk '$1 == "any-any" { print $2, $3; exit }') || true
   if ! [[ "$version" =~ $VERSION_PATTERN ]]; then
     fail "the store's list for $target is not one this installer reads"
   fi
   if [ -z "$digest" ]; then
-    fail "redvars $version has no executable for $os-$arch"
+    fail "redvars $version is not an npm package; versions before 0.10.0 were executables, which this installer no longer installs"
   fi
-  if ! [[ "$digest" =~ ^[0-9a-f]{64}$ && "$file" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+  if ! [[ "$digest" =~ ^[0-9a-f]{64}$ && "$file" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.tgz$ ]]; then
     fail "the store's list for $target is not one this installer reads"
   fi
-  # The store serves the executable gzip-compressed; releases before it did list the executable itself.
-  local packed=false
-  case "$file" in *.gz) packed=true ;; esac
-  if [ "$packed" = true ]; then
-    command -v gzip >/dev/null 2>&1 || fail "needs gzip to unpack the download"
-  fi
 
-  local dir
-  if [ "$(id -u)" = 0 ]; then dir=/usr/local/bin; else dir="$HOME/.local/bin"; fi
-  mkdir -p "$dir"
-
-  # Downloaded into the install folder, so the last step is a rename, even over a running redvars.
-  download="$dir/.redvars-$version.download"
-  trap 'rm -f "$download" "$download.gz"' EXIT
-  local fetched="$download"
-  if [ "$packed" = true ]; then fetched="$download.gz"; fi
-  echo "Downloading redvars $version for $os-$arch"
-  fetch "$releases/$file" >"$fetched" || fail "could not download $releases/$file"
-  # The digest is the download's, so nothing unchecked is unpacked.
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  local package="$work/${file##*/}"
+  echo "Downloading redvars $version"
+  fetch "$releases/$file" >"$package" || fail "could not download $releases/$file"
+  # The digest is the download's, so npm unpacks nothing unchecked.
   local actual
-  actual="$(sha256 "$fetched")"
+  actual="$(sha256 "$package")"
   if [ "$actual" != "$digest" ]; then
     fail "the download's SHA-256 is $actual, not $digest as the store lists it; nothing was installed"
   fi
-  if [ "$packed" = true ]; then
-    gzip -dc "$fetched" >"$download" || fail "could not unpack $file; nothing was installed"
-    rm -f "$fetched"
-  fi
-  chmod 755 "$download"
-  "$download" --version >/dev/null 2>&1 || fail "redvars $version does not run on this system; nothing was installed"
-  mv -f "$download" "$dir/redvars"
-  trap - EXIT
 
-  echo "Installed redvars $version at $dir/redvars"
+  # The executable an earlier installer put where npm is about to put its command, or ahead of it on
+  # the PATH. npm's own is a link, which stays.
+  local old
+  for old in "$HOME/.local/bin/redvars" /usr/local/bin/redvars; do
+    if [ -f "$old" ] && [ ! -L "$old" ]; then
+      rm -f "$old" 2>/dev/null && echo "Removed the redvars executable an earlier installer put at $old" ||
+        echo "An earlier redvars executable is at $old; remove it so that it does not run instead: sudo rm $old"
+    fi
+  done
+
+  local prefix
+  prefix="$(npm prefix -g)"
+  if ! npm install -g "$package"; then
+    if [ ! -w "$prefix" ] || { [ -d "$prefix/lib/node_modules" ] && [ ! -w "$prefix/lib/node_modules" ]; }; then
+      fail "npm could not install into $prefix, which needs root: curl -fsSL https://redvars.com/install.sh | sudo bash${1:+ -s $1}"
+    fi
+    fail "npm could not install redvars $version; nothing was installed"
+  fi
+
+  echo "Installed redvars $version in $prefix"
   case ":$PATH:" in
-    *":$dir:"*) echo "Run: redvars --help" ;;
-    *) path_help "$dir" ;;
+    *":$prefix/bin:"*) echo "Run: redvars --help" ;;
+    *) echo "$prefix/bin, where npm puts commands, is not on your PATH. Add it, then run: redvars --help" ;;
   esac
 }
 
@@ -127,22 +120,6 @@ sha256() {
   else
     shasum -a 256 "$1" | cut -d ' ' -f 1
   fi
-}
-
-# How to put the folder on the PATH of the user's shell; this script changes no shell profile.
-path_help() {
-  local dir="$1" profile
-  case "$(basename "${SHELL:-sh}")" in
-    zsh) profile="$HOME/.zshrc" ;;
-    bash) if [ "$(uname -s)" = Darwin ]; then profile="$HOME/.bash_profile"; else profile="$HOME/.bashrc"; fi ;;
-    fish)
-      echo "$dir is not on your PATH. Add it with: fish_add_path $dir"
-      return
-      ;;
-    *) profile="$HOME/.profile" ;;
-  esac
-  echo "$dir is not on your PATH. Add it, then open a new terminal:"
-  echo "  echo 'export PATH=\"$dir:\$PATH\"' >> $profile"
 }
 
 main "$@"
